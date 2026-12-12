@@ -1,8 +1,18 @@
 # Auto Buff
 
-Automates the equipped brooch and Lein's Dark Root Beer during combat and your class buff. Supports all 13 TERA classes.
+Use your equipped brooch with class buffs. Select one drink in Toolbox chat. The last choice is saved in `config.json` across logins and characters. Existing configurations default to Beer and retain their enabled settings.
 
-## How it works
+- `/8 auto beer` selects Lein's Dark Root Beer for class buff windows.
+- `/8 auto wine` selects Wine for dungeon combat and turns Beer off. The color follows the current class. If that wine is missing, no other drink is used.
+- `/8 buff wine status` shows the selected color, inventory availability, remaining effect and known drink cooldown.
+
+**Red Wine** applies to Warrior, Lancer, Slayer, Berserker, Archer, Brawler and Valkyrie. **White Wine** applies to Sorcerer, Priest, Mystic, Reaper, Gunner and Ninja.
+
+Wine starts when you enter combat in a dungeon. It does not require a class buff. The module uses the remaining duration of your actual wine effect, normally five minutes, and requests a refresh with one second left. The shorter item cooldown cannot cause an early refresh. An existing Beer effect or shared drink cooldown delays Wine. When switching to Beer, the module respects active Wine and the shared cooldown.
+
+After death the module waits until you are alive, in dungeon combat and able to use the item. It pauses on boss defeat and during the Bahaar intermission. Wine always requires combat, even in Pit of Petrax. Brooch behavior is independent of your selection.
+
+## Brooch and Beer
 
 The module waits for your server-confirmed class buff and combat status. It uses the equipped brooch and available beer individually, 100 ms apart, as their cooldowns allow. Leaving combat or the defeat of the last tracked boss stops pending automatic uses even while the buff remains active. In **Pit of Petrax**, the class buff can trigger both items outside combat.
 
@@ -46,7 +56,7 @@ Place the `auto-buff` folder in Toolbox's `mods` directory and restart Toolbox. 
 |---|---|
 | `buff` / `buff status` | Show selected class, trigger buffs, equipped items and known cooldowns |
 | `buff on` / `buff off` | Save enabled state |
-| `buff beer on` / `buff beer off` | Save beer automation preference |
+| `buff beer on` / `buff beer off` | Select Beer or disable Beer. Turning Beer off does not select Wine. |
 | `buff brooch on` / `buff brooch off` | Save brooch automation preference |
 | `buff beer` / `buff brooch` | Toggle that item and save |
 | `buff beer status` / `buff brooch status` | Show that item's preference and known cooldown |
@@ -57,7 +67,7 @@ Place the `auto-buff` folder in Toolbox's `mods` directory and restart Toolbox. 
 
 Code changes require restarting Toolbox. Logging starts OFF.
 
-Beer and brooch can be disabled independently without turning off the other item. Their preferences survive restarting the game and Toolbox. `buff off` pauses the whole module; item switches do not override it. Known cooldowns continue to be tracked while an item is disabled.
+Beer and brooch can be disabled independently. To stop both drinks while keeping brooch automation, select Beer and run `buff beer off`. Their preferences survive restarting the game and Toolbox. `buff off` pauses the whole module; item switches do not override it. Known cooldowns continue to be tracked while an item is disabled.
 
 ## Settings and cooldowns
 

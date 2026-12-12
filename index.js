@@ -32,6 +32,9 @@ module.exports = function AutoBuff(mod) {
     available: () => mod.game.isIngame && !mod.game.isInLoadingScreen && mod.game.me.alive &&
       (mod.game.me.zone === PETRAX_ZONE || (inCombat && !bossFightEnded && !bahaarPaused())) &&
       !!profile && profileClass === mod.game.me.class && !mod.game.me.mounted && !mod.game.contract.active && location !== null,
+    wineAvailable: () => inCombat && !bossFightEnded && !bahaarPaused() && mod.game.me.inDungeon === true &&
+      mod.game.isIngame && !mod.game.isInLoadingScreen && mod.game.me.alive &&
+      !mod.game.me.mounted && !mod.game.contract.active && location !== null,
     select: selectItems,
     send: sendItem,
     record
@@ -53,7 +56,7 @@ module.exports = function AutoBuff(mod) {
   function applyProfile() {
     const job = mod.game.me.class;
     if (profileClass !== job) {
-      engine.reset(); acceptedTriggers.clear(); ownCastAt = -Infinity;
+      engine.reset(false, true); acceptedTriggers.clear(); ownCastAt = -Infinity;
     }
     profileClass = job; profile = profiles[job] || null;
     const triggerBuffIds = [...new Set([
@@ -102,6 +105,9 @@ module.exports = function AutoBuff(mod) {
       if (!Number.isInteger(data[key]) || data[key] < min || data[key] > max)
         throw new Error(`Invalid ${key}: expected ${min}..${max}.`);
     }
+    data.consumable ??= 'beer';
+    if (!['wine', 'beer'].includes(data.consumable)) throw new Error('Invalid consumable. Choose beer or wine.');
+    if (data.consumable === 'wine') data.beer.enabled = false;
     return data;
   }
   function save(file, data) {
@@ -121,7 +127,13 @@ module.exports = function AutoBuff(mod) {
       const equipped = mod.game.inventory.equipmentItems.find(item => item.slot === 20);
       return equipped && (!config.brooch.itemId || config.brooch.itemId === equipped.id) ? [equipped] : [];
     }
-    return config.beer.itemIds.map(id => mod.game.inventory.findInBagOrPockets(id))
+    if (kind === 'wine') {
+      const wine = Automation.wineFor(mod.game.me.class);
+      const item = wine && mod.game.inventory.findInBagOrPockets(wine.item);
+      return item && item.amount > 0 ? [item] : [];
+    }
+    return config.beer.itemIds.filter(id => !Automation.isWineItem(id))
+      .map(id => mod.game.inventory.findInBagOrPockets(id))
       .filter(item => item && item.amount > 0);
   }
   function sendItem(item) {
@@ -149,7 +161,7 @@ module.exports = function AutoBuff(mod) {
       source: packet.source, class: profileClass,
       name: mod.game.data?.abnormalities?.get(packet.id)?.name });
     const trigger = engine.triggerIds().includes(packet.id);
-    if (!trigger && !['brooch', 'beer'].some(kind =>
+    if (!trigger && !Automation.isWineBuff(packet.id) && !['brooch', 'beer'].some(kind =>
         config[kind].buffIds.includes(packet.id) || config[kind].cooldownBuffIds.includes(packet.id))) return;
     if (name === 'S_ABNORMALITY_END') {
       if (engine.cooldownBuffs.get(packet.id) > Date.now()) holdBahaarReset(name);
@@ -185,7 +197,7 @@ module.exports = function AutoBuff(mod) {
   mod.hook('S_START_COOLTIME_ITEM', 1, options, packet => {
     const milliseconds = Number(packet.cooldown) * 1000;
     if (!Number.isFinite(milliseconds) || milliseconds < 0) return;
-    const trackedItem = config.beer.itemIds.includes(packet.item) ||
+    const trackedItem = Automation.isWineItem(packet.item) || config.beer.itemIds.includes(packet.item) ||
       selectItems('brooch').some(item => item.id === packet.item);
     // The phase reset can arrive before the health update that closes phase one.
     if (trackedItem && milliseconds === 0 && engine.cooldowns.get(packet.item) > Date.now())
@@ -198,7 +210,9 @@ module.exports = function AutoBuff(mod) {
       name: mod.game.data?.items?.get(packet.id)?.name });
     if (learning && learning.until > Date.now()) {
       const kind = learning.kind;
-      if (kind === 'brooch' && !selectItems('brooch').some(item => item.id === packet.id)) {
+      if (kind === 'beer' && Automation.isWineItem(packet.id)) {
+        message('Wine cannot be learned as beer. Use auto wine to select it.');
+      } else if (kind === 'brooch' && !selectItems('brooch').some(item => item.id === packet.id)) {
         message('Learning: use the equipped brooch. Other items are ignored.');
       } else {
         if (kind === 'brooch') config.brooch.itemId = packet.id;
@@ -211,7 +225,7 @@ module.exports = function AutoBuff(mod) {
     engine.manual(packet.id);
   });
   mod.hook('S_SYSTEM_MESSAGE', 1, options, packet => {
-    if (!engine.active() || !logFile) return;
+    if (!logFile || (!engine.active() && config.consumable !== 'wine')) return;
     record('SYSTEM_MESSAGE', { message: packet.message });
   });
   function resetCombat(active = false) {
@@ -293,12 +307,14 @@ module.exports = function AutoBuff(mod) {
     if (packet.gameId !== mod.game.me.gameId) return;
     const active = packet.status === 1;
     if (active === inCombat) return;
-    if (active) inCombat = true;
-    else resetCombat();
+    if (active) {
+      inCombat = true;
+      engine.wineAttempts = 0;
+    } else resetCombat();
     engine.wake();
   });
   mod.hook('S_BOSS_GAGE_INFO', 3, options, packet => {
-    if (!mod.game.isIngame || mod.game.isInLoadingScreen || mod.game.me.zone === PETRAX_ZONE) return;
+    if (!mod.game.isIngame || mod.game.isInLoadingScreen) return;
     if (mod.game.me.zone === BAHAAR_ZONE && packet.huntingZoneId === BAHAAR_HUNTING_ZONE &&
         (packet.templateId === BAHAAR_PHASE_ONE || packet.templateId === BAHAAR_PHASE_TWO)) {
       const previous = bahaarBossPhases.get(packet.id);
@@ -320,6 +336,9 @@ module.exports = function AutoBuff(mod) {
     setBahaarPhase('phase-two', 'S_NPC_STATUS');
   });
   mod.hook('S_CREATURE_LIFE', 3, options, packet => {
+    // Game state emits resurrect after this hook, even if no movement follows.
+    if (packet.alive && packet.gameId === mod.game.me.gameId && !mod.game.me.alive && packet.loc)
+      location = packet.loc;
     if (!packet.alive) bossDied(packet.gameId, 'S_CREATURE_LIFE');
   });
   mod.hook('S_DESPAWN_NPC', 3, options, packet => {
@@ -354,7 +373,16 @@ module.exports = function AutoBuff(mod) {
     }
   });
   function pause() {
-    resetEncounter(); engine.reset(); acceptedTriggers.clear(); ownCastAt = -Infinity; location = null; learning = null;
+    resetEncounter(); engine.reset(false, true); acceptedTriggers.clear(); ownCastAt = -Infinity; location = null; learning = null;
+  }
+  function onDeath() {
+    // Drop the effects, retain real cooldowns and encounter boundaries.
+    engine.reset();
+    acceptedTriggers.clear(); ownCastAt = -Infinity; location = null; learning = null;
+  }
+  function onResurrect() {
+    inCombat = Boolean(mod.game.me.inCombat);
+    engine.wake();
   }
   function leave() { saveCooldowns(); resetEncounter(); engine.reset(true); acceptedTriggers.clear(); ownCastAt = -Infinity;
     location = null; character = null; learning = null; }
@@ -363,7 +391,8 @@ module.exports = function AutoBuff(mod) {
   mod.game.on('leave_game', leave);
   mod.game.on('enter_loading_screen', pause);
   mod.game.on('leave_loading_screen', onReady);
-  mod.game.me.on('die', pause);
+  mod.game.me.on('die', onDeath);
+  mod.game.me.on('resurrect', onResurrect);
   mod.game.me.on('dismount', onReady);
   mod.game.me.on('change_template', onReady);
   mod.game.contract.on('end', onReady);
@@ -371,12 +400,45 @@ module.exports = function AutoBuff(mod) {
 
   function setEnabled(kind, enabled) {
     const next = kind ? { ...config, [kind]: { ...config[kind], enabled } } : { ...config, enabled };
+    if (kind === 'beer' && enabled) next.consumable = 'beer';
     // Apply only after saving succeeds so an I/O error cannot change the active settings.
     save(configPath, next);
     config = next;
     applyProfile();
     message(`${kind || 'Auto Buff'} ${enabled ? 'ON' : 'OFF'}`);
   }
+
+  function wineStatus() {
+    const wine = Automation.wineFor(mod.game.me.class);
+    const remaining = Math.max(0, engine.wineUntil() - Date.now());
+    const cooldown = Math.max(0, engine.cooldownUntil('wine') - Date.now());
+    const available = wine && selectItems('wine')[0];
+    message(`${wine?.name || 'Unknown class'} ${config.consumable === 'wine' ? 'ON' : 'OFF'} | ` +
+      `${available ? 'in inventory' : 'not found'} | buff ${Math.ceil(remaining / 1000)}s | drink cooldown ${Math.ceil(cooldown / 1000)}s`);
+  }
+  function chooseDrink(consumable) {
+    const next = { ...config, consumable, beer: { ...config.beer, enabled: consumable === 'beer' } };
+    try { save(configPath, next); }
+    catch (error) { message('Could not save drink selection: ' + error.message); return; }
+    if (config.consumable !== consumable) engine.wineAttempts = 0;
+    config = next;
+    if (learning?.kind === 'beer') learning = null;
+    applyProfile();
+    if (consumable === 'wine') wineStatus();
+    else message('Beer selected. Wine OFF.');
+    if (!config.enabled) message('Auto Buff is paused. Use buff on to resume.');
+  }
+
+  // The command module reads private channel 18 at order -10. Quest Manager
+  // owns "auto", so only consume these two exact /8 messages before dispatch.
+  mod.hook('C_CHAT', 1, { order: -11, filter: { fake: false, silenced: false } }, packet => {
+    if (packet.channel !== 18) return;
+    const text = packet.message.replace(/<[^>]+>/g, '').trim();
+    const match = /^auto\s+(beer|wine)$/i.exec(text);
+    if (!match) return;
+    chooseDrink(match[1].toLowerCase());
+    return false;
+  });
 
   mod.command.add('buff', (action = 'status', argument) => {
     action = action.toLowerCase();
@@ -392,6 +454,8 @@ module.exports = function AutoBuff(mod) {
         try { setEnabled(action, option === undefined ? !config[action].enabled : option === 'on'); }
         catch (error) { message(error.message); }
       } else message(`buff ${action} [on/off/status]`);
+    } else if (action === 'wine' && (!argument || argument.toLowerCase() === 'status')) {
+      wineStatus();
     } else if (action === 'reload') {
       try {
         const nextConfig = readConfig(), nextProfiles = readProfiles();
@@ -415,6 +479,7 @@ module.exports = function AutoBuff(mod) {
     } else if (action === 'status') {
       message(`${config.enabled ? 'ON' : 'OFF'} | ${profileClass || 'unknown class'} | ` +
         `${engine.config.triggerNames.join(' / ') || 'no class profile'}: ${engine.active() ? 'active' : 'inactive'}`);
+      wineStatus();
       for (const kind of ['brooch', 'beer']) {
         const items = selectItems(kind);
         const state = config[kind].enabled ? 'ON' : 'OFF';
@@ -422,14 +487,15 @@ module.exports = function AutoBuff(mod) {
         const remaining = Math.max(0, engine.cooldownUntil(kind, items) - Date.now());
         message(`${kind} ${state}: ${items.map(item => item.id).join(', ')} | known cooldown ${Math.ceil(remaining / 1000)}s`);
       }
-    } else message('buff on/off/status/reload/log | buff beer/brooch [on/off/status] | buff learn beer/brooch');
+    } else message('auto beer/wine | buff wine status | buff on/off/status/reload/log | buff beer/brooch [on/off/status] | buff learn beer/brooch');
   });
   this.destructor = () => {
     saveCooldowns(); engine.reset(true);
     mod.game.removeListener('leave_game', leave);
     mod.game.removeListener('enter_loading_screen', pause);
     mod.game.removeListener('leave_loading_screen', onReady);
-    mod.game.me.removeListener('die', pause);
+    mod.game.me.removeListener('die', onDeath);
+    mod.game.me.removeListener('resurrect', onResurrect);
     mod.game.me.removeListener('dismount', onReady);
     mod.game.me.removeListener('change_template', onReady);
     mod.game.contract.removeListener('end', onReady);
