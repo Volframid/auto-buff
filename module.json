@@ -2,7 +2,7 @@
   "name": "auto-buff",
   "author": "CEM",
   "description": "Use a brooch with class buffs and choose between burst Beer and dungeon-combat Wine.",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "disableAutoUpdate": false,
   "options": {
     "niceName": "Auto Buff",

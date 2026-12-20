@@ -86,3 +86,19 @@ Automatic updates are enabled and downloaded from this repository's `main` branc
 Install the `auto-buff` folder from the latest release ZIP into Toolbox's `mods` directory. Keep only one copy and restart Toolbox. For source downloads, remove GitHub's branch suffix from the folder name so it is `auto-buff`.
 
 The repository regenerates SHA-256 file hashes automatically after changes to `main`. Maintainers can also run `node scripts/build-manifest.cjs` locally. Toolbox's global and per-module update switches must remain enabled to receive updates.
+
+### Optional boss guard
+
+Use `/8 buff guard on`, `/8 buff guard off` or `/8 buff guard status`. Off by default. Enable before the first boss gauge. The saved rules apply to automatic Wine, Beer and brooch requests only. Manual casts are untouched. Disabling immediately returns to the normal combat, class and Bahaar checks.
+
+The two initial rules use a conservative two-percentage-point margin. Bahaar phase one pauses at 22% ahead of the known 20% transition. Phase two pauses at 2% before death. These are adjustable HP thresholds, not time-to-kill estimates. A tracked early cooldown clear, boss despawn, death or an untargeted reset to full HP also pauses requests until fresh boss damage, a new encounter or a matching phase change. Actual boss death remains blocked for that pull. Petrax ignores these rules.
+
+After the first save, edit `bossGuard.rules` in `config.json` and use `/8 buff reload` between fights. Example additional rule for the Dreadspire third-floor gauge, with an optional 4% cutoff:
+
+```json
+{ "zone": 9034, "huntingZoneId": 434, "templateId": 3000, "stopAtPercent": 4, "invulnerabilityBuffIds": [] }
+```
+
+Match all three numeric identifiers from the local zone and server boss gauge. Use one rule per identity. Set `stopAtPercent` to an integer from 0 to 99. Only add verified **boss** immunity effect IDs in `invulnerabilityBuffIds`. None are assumed by default. Effects observed after the matching gauge pause use through their reported duration or removal. A brief combat exit does not clear a live restriction. A fresh boss gauge or damage can reopen the window. Confirmed death followed by combat exit, zone loading and logout clear the encounter. It cannot anticipate an unseen boss, a mechanic with no configured signal or a transition before its first packet.
+
+Battle Notify can recheck missing items and silence the brooch timer after a confirmed automatic activation. No standalone dependency is required.

@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const Automation = require('./lib/automation');
+const BossGuard = require('./lib/boss-guard');
 
 const PETRAX_ZONE = 9126;
 const BAHAAR_ZONE = 9044;
@@ -24,18 +25,24 @@ module.exports = function AutoBuff(mod) {
   let bahaarPhaseOneHp = null;
   const acceptedTriggers = new Set();
   let ownCastAt = -Infinity;
+  let broochRequest = null, autoBroochId = null;
   const stored = readJson(statePath, {});
   const options = { order: -9000002, filter: { fake: false, modified: null, silenced: null } };
+  const guard = new BossGuard(mod, () => {
+    record('BOSS_GUARD', { gameId: guard.id, reason: guard.reason() });
+    engine.wake();
+  });
   const engine = new Automation({
     config, now: Date.now,
     setTimeout: (fn, delay) => mod.setTimeout(fn, delay), clearTimeout: timer => mod.clearTimeout(timer),
     available: () => mod.game.isIngame && !mod.game.isInLoadingScreen && mod.game.me.alive &&
-      (mod.game.me.zone === PETRAX_ZONE || (inCombat && !bossFightEnded && !bahaarPaused())) &&
+      (mod.game.me.zone === PETRAX_ZONE || (inCombat && !bossFightEnded && !bahaarPaused() && !guard.reason())) &&
       !!profile && profileClass === mod.game.me.class && !mod.game.me.mounted && !mod.game.contract.active && location !== null,
-    wineAvailable: () => inCombat && !bossFightEnded && !bahaarPaused() && mod.game.me.inDungeon === true &&
+    wineAvailable: () => inCombat && !bossFightEnded && !bahaarPaused() && !guard.reason() && mod.game.me.inDungeon === true &&
       mod.game.isIngame && !mod.game.isInLoadingScreen && mod.game.me.alive &&
       !mod.game.me.mounted && !mod.game.contract.active && location !== null,
     select: selectItems,
+    missing: kind => mod.game.emit('auto-buff:missing', kind),
     send: sendItem,
     record
   });
@@ -108,6 +115,7 @@ module.exports = function AutoBuff(mod) {
     data.consumable ??= 'beer';
     if (!['wine', 'beer'].includes(data.consumable)) throw new Error('Invalid consumable. Choose beer or wine.');
     if (data.consumable === 'wine') data.beer.enabled = false;
+    BossGuard.validate(data);
     return data;
   }
   function save(file, data) {
@@ -142,8 +150,16 @@ module.exports = function AutoBuff(mod) {
       dest: { x: 0, y: 0, z: 0 }, loc: location, w: facing,
       unk1: 0, unk2: 0, unk3: 0, unk4: true
     };
+    if (selectItems('brooch')[0]?.id === item.id)
+      broochRequest = { id: item.id, until: Date.now() + config.acknowledgementMs };
     record('AUTO_ITEM_PACKET', packet);
-    mod.toServer('C_USE_ITEM', 3, packet);
+    try {
+      if (mod.toServer('C_USE_ITEM', 3, packet) === false && broochRequest?.id === item.id)
+        broochRequest = null;
+    } catch (error) {
+      if (broochRequest?.id === item.id) broochRequest = null;
+      throw error;
+    }
   }
   function saveCooldowns() {
     if (!character) return;
@@ -155,7 +171,7 @@ module.exports = function AutoBuff(mod) {
     catch (error) { mod.error(`Cannot save item cooldowns: ${error.message}`); }
   }
   function ownBuff(name, packet) {
-    if (packet.target !== mod.game.me.gameId) return;
+    if (packet.target !== mod.game.me.gameId) return guard.abnormal(name, packet);
     if (profileClass !== mod.game.me.class) applyProfile();
     record(name, { id: packet.id, duration: packet.duration, stacks: packet.stacks,
       source: packet.source, class: profileClass,
@@ -185,6 +201,10 @@ module.exports = function AutoBuff(mod) {
         (data?.infinity === true || data?.infinity === 1 || data?.infinity === 'true');
       if (infinite || Number.isSafeInteger(duration) && duration > 0) {
         if (trigger) acceptedTriggers.add(packet.id);
+        if (config.brooch.buffIds.includes(packet.id)) {
+          autoBroochId = broochRequest?.until >= Date.now() ? broochRequest.id : null;
+          broochRequest = null;
+        }
         engine.buff(packet.id, infinite ? Infinity : duration);
       }
     }
@@ -222,6 +242,7 @@ module.exports = function AutoBuff(mod) {
         learning = null;
       }
     }
+    if (selectItems('brooch')[0]?.id === packet.id) broochRequest = autoBroochId = null;
     engine.manual(packet.id);
   });
   mod.hook('S_SYSTEM_MESSAGE', 1, options, packet => {
@@ -229,11 +250,15 @@ module.exports = function AutoBuff(mod) {
     record('SYSTEM_MESSAGE', { message: packet.message });
   });
   function resetCombat(active = false) {
+    // A combat flag can flicker during a mechanic. Keep a live restriction until
+    // fresh boss evidence, but do not carry a defeated boss into a new pull.
+    if (guard.hold === 'fight ended') guard.clear();
     inCombat = active;
     bossFightEnded = false;
     bosses.clear();
   }
   function resetEncounter(active = false) {
+    guard.clear();
     resetCombat(active);
     bahaarPhase = null;
     bahaarPhaseOneHp = null;
@@ -250,11 +275,13 @@ module.exports = function AutoBuff(mod) {
     engine.wake();
   }
   function holdBahaarReset(packetName) {
+    guard.pause('cooldown reset');
     if (mod.game.me.zone === BAHAAR_ZONE && bahaarPhase === 'phase-one')
       setBahaarPhase('confirming-reset', packetName);
   }
   function bossDied(gameId, packetName) {
     if (!bosses.has(gameId) || bosses.get(gameId) === 'dead') return;
+    guard.pause('fight ended', gameId);
     bosses.set(gameId, 'dead');
     if (!inCombat) return;
     for (const status of bosses.values()) if (status === 'active') return;
@@ -317,14 +344,22 @@ module.exports = function AutoBuff(mod) {
     if (!mod.game.isIngame || mod.game.isInLoadingScreen) return;
     if (mod.game.me.zone === BAHAAR_ZONE && packet.huntingZoneId === BAHAAR_HUNTING_ZONE &&
         (packet.templateId === BAHAAR_PHASE_ONE || packet.templateId === BAHAAR_PHASE_TWO)) {
+      // A late gauge from a different P1 entity must not replace the live P2 rule.
+      if (packet.templateId === BAHAAR_PHASE_ONE && guard.rule?.templateId === BAHAAR_PHASE_TWO &&
+          bahaarPhase === 'phase-two') return;
+      if (packet.templateId === BAHAAR_PHASE_TWO && packet.maxHp > 0n && packet.curHp >= packet.maxHp &&
+          guard.rule?.templateId === BAHAAR_PHASE_ONE && guard.low && bahaarPhase === 'phase-one')
+        setBahaarPhase('intermission', 'S_BOSS_GAGE_INFO');
       const previous = bahaarBossPhases.get(packet.id);
       if (previous === BAHAAR_PHASE_TWO && packet.templateId === BAHAAR_PHASE_ONE) return;
       if (previous === BAHAAR_PHASE_ONE && packet.templateId === BAHAAR_PHASE_TWO) bosses.delete(packet.id);
       bahaarBossPhases.set(packet.id, packet.templateId);
     }
+    guard.gauge(config.bossGuard, mod.game.me.zone, packet);
     observeBossHealth(packet.id, packet.curHp, packet.maxHp, Boolean(packet.target), 'S_BOSS_GAGE_INFO');
   });
   mod.hook('S_CREATURE_CHANGE_HP', 6, options, packet => {
+    guard.health(packet.target, packet.curHp, packet.maxHp);
     if (bosses.has(packet.target) || bahaarBossPhases.has(packet.target))
       observeBossHealth(packet.target, packet.curHp, packet.maxHp, false, 'S_CREATURE_CHANGE_HP');
   });
@@ -342,10 +377,12 @@ module.exports = function AutoBuff(mod) {
     if (!packet.alive) bossDied(packet.gameId, 'S_CREATURE_LIFE');
   });
   mod.hook('S_DESPAWN_NPC', 3, options, packet => {
+    guard.pause('boss despawned', packet.gameId);
     if (packet.type === 5) bossDied(packet.gameId, 'S_DESPAWN_NPC');
     else if (bosses.get(packet.gameId) !== 'dead') bosses.delete(packet.gameId);
   });
   mod.hook('S_LOGIN', mod.majorPatchVersion >= 86 ? 14 : 13, packet => {
+    broochRequest = autoBroochId = null;
     engine.reset(true); location = null; learning = null;
     resetEncounter(packet.status === 1);
     acceptedTriggers.clear(); ownCastAt = -Infinity; applyProfile();
@@ -377,6 +414,7 @@ module.exports = function AutoBuff(mod) {
   }
   function onDeath() {
     // Drop the effects, retain real cooldowns and encounter boundaries.
+    guard.pause('awaiting fresh boss damage after death');
     engine.reset();
     acceptedTriggers.clear(); ownCastAt = -Infinity; location = null; learning = null;
   }
@@ -442,7 +480,20 @@ module.exports = function AutoBuff(mod) {
 
   mod.command.add('buff', (action = 'status', argument) => {
     action = action.toLowerCase();
-    if (action === 'on' || action === 'off') {
+    if (action === 'guard') {
+      const value = argument?.toLowerCase() || 'status';
+      if (!['on', 'off', 'status'].includes(value)) return message('buff guard on/off/status');
+      if (value !== 'status') {
+        const next = { ...config, bossGuard: { ...config.bossGuard, enabled: value === 'on' } };
+        try { save(configPath, next); }
+        catch (error) { return message('Could not save guard: ' + error.message); }
+        config = next;
+        if (!next.bossGuard.enabled) guard.clear();
+        applyProfile();
+      }
+      message('Boss guard ' + (config.bossGuard.enabled ? 'ON' : 'OFF') +
+        ' | rules ' + config.bossGuard.rules.length + ' | ' + (guard.reason() || (guard.rule ? 'tracking' : 'waiting for gauge')));
+    } else if (action === 'on' || action === 'off') {
       try { setEnabled(null, action === 'on'); }
       catch (error) { message(error.message); }
     } else if (action === 'beer' || action === 'brooch') {
@@ -459,7 +510,7 @@ module.exports = function AutoBuff(mod) {
     } else if (action === 'reload') {
       try {
         const nextConfig = readConfig(), nextProfiles = readProfiles();
-        config = nextConfig; profiles = nextProfiles; applyProfile();
+        guard.clear(); config = nextConfig; profiles = nextProfiles; applyProfile();
         message('config.json and class-buffs.json reloaded.');
       }
       catch (error) { message(error.message); }
@@ -487,9 +538,27 @@ module.exports = function AutoBuff(mod) {
         const remaining = Math.max(0, engine.cooldownUntil(kind, items) - Date.now());
         message(`${kind} ${state}: ${items.map(item => item.id).join(', ')} | known cooldown ${Math.ceil(remaining / 1000)}s`);
       }
-    } else message('auto beer/wine | buff wine status | buff on/off/status/reload/log | buff beer/brooch [on/off/status] | buff learn beer/brooch');
+    } else message('auto beer/wine | buff guard on/off/status | buff wine status | buff on/off/status/reload/log | buff beer/brooch [on/off/status] | buff learn beer/brooch');
   });
+  function reportState(state) {
+    const now = Date.now();
+    if (!config.enabled) return;
+    state.broochId = profile && config.brooch.enabled && autoBroochId === selectItems('brooch')[0]?.id ? autoBroochId : null;
+    if (!inCombat || !mod.game.me.alive || bossFightEnded || guard.reason() || bahaarPaused()) return;
+    if (config.consumable === 'wine' && engine.wineDeadline(now) <= now && !selectItems('wine').length)
+      state.wine = Automation.wineFor(mod.game.me.class)?.name;
+    if (engine.active() && engine.available()) {
+      for (const kind of ['beer', 'brooch']) {
+        if (config[kind].enabled && !engine.done.has(kind) && engine.itemWindowAllows(kind, now) &&
+            engine.blockedUntil(kind) <= now && !selectItems(kind).length)
+          state[kind + 'Missing'] = true;
+      }
+    }
+  }
+  mod.game.on('auto-buff:query', reportState);
   this.destructor = () => {
+    guard.clear();
+    mod.game.removeListener('auto-buff:query', reportState);
     saveCooldowns(); engine.reset(true);
     mod.game.removeListener('leave_game', leave);
     mod.game.removeListener('enter_loading_screen', pause);
